@@ -1,4 +1,5 @@
 using System.IO;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using CommunityToolkit.Mvvm.ComponentModel;
 using EmuDOS.Core.Library;
@@ -53,11 +54,21 @@ public sealed partial class GameTile : ObservableObject
     /// <summary>Whether a 3D box render has been downloaded for this game.</summary>
     public bool Has3D => File.Exists(Box3DPath);
 
+    /// <summary>Whether the shelf shows the 3D box rather than the flat cover.</summary>
+    public bool Shows3D => _prefer3D && Has3D;
+
     public long Id => _game.Id;
 
     public string Title => _game.Title;
 
     public LibraryGame Game => _game;
+
+    /// <summary>The title and color of the box drawn when there is no cover.</summary>
+    public string CardTitle => TitleCard.TextOf(Title);
+
+    public double CardTextWidth => TitleCard.TextWidthOf(CardTitle);
+
+    public Brush CardColor => TitleCard.ColorOf(Title);
 
     /// <summary>Adopt a refreshed library row (e.g. after a ScreenScraper-driven rename) and update
     /// the displayed title in place — no cover reload, no loss of selection.</summary>
@@ -65,6 +76,9 @@ public sealed partial class GameTile : ObservableObject
     {
         _game = game;
         OnPropertyChanged(nameof(Title));
+        OnPropertyChanged(nameof(CardTitle));
+        OnPropertyChanged(nameof(CardTextWidth));
+        OnPropertyChanged(nameof(CardColor));
     }
 
     /// <summary>Uniform box height — all boxes share this so their bottoms rest on one shelf line.</summary>

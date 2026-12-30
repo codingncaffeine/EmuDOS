@@ -119,13 +119,12 @@ public sealed partial class MainViewModel : ObservableObject
     {
         try
         {
-            var s = _services.Settings;
+            // Only the app's own old default folders: a folder the user chose in Preferences is where
+            // they want captures to stay, so nothing is ever moved out of it.
             var p = _services.Paths;
-            var flatShots = string.IsNullOrWhiteSpace(s.ScreenshotFolder) ? p.ScreenshotsDir : s.ScreenshotFolder;
-            var flatVids = string.IsNullOrWhiteSpace(s.VideoFolder) ? p.VideosDir : s.VideoFolder;
             var marker = Path.Combine(p.DataRoot, ".media-migrated");
             var games = _services.Library.GetGames().Select(g => (g.Title, g.GameboxPath));
-            EmuDOS.Core.Library.MediaMigration.Run(marker, flatShots, flatVids, games);
+            EmuDOS.Core.Library.MediaMigration.Run(marker, p.ScreenshotsDir, p.VideosDir, games);
         }
         catch { /* migration is best-effort; capture already writes per-game */ }
     }
@@ -318,6 +317,14 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 Install(path, installed);
             }
+            else if (Directory.Exists(path) && await Task.Run(() => Core.Import.CollectionScanner.Items(path)) is not null)
+            {
+                // A folder of games: each game imports on its own (ImportPathsAsync expands it), and
+                // ROMs/SoundFonts kept beside them still install.
+                foreach (var file in await Task.Run(() => SystemFilesIn(path).ToList()))
+                    Install(file, installed);
+                toImport.Add(path);
+            }
             else if (Directory.Exists(path))
             {
                 // Look inside the folder for ROMs/SoundFonts (e.g. a dropped "MT-32 ROMs" folder).
@@ -376,9 +383,22 @@ public sealed partial class MainViewModel : ObservableObject
     /// individually.</summary>
     public async Task ImportPathsAsync(IEnumerable<string> paths)
     {
-        var all = paths.ToList();
-        var discFiles = all.Where(p => File.Exists(p) && Core.Import.ImportPipeline.IsDiscFile(p)).ToHashSet();
-        var singles = all.Where(p => !discFiles.Contains(p)).ToList();
+        await _services.CatalogReady; // the built-in catalog is installed before the first match
+        // The core is also what trial boots run on: fetch it now, as the first launch would, so the very
+        // first imports get them. A failed download only means this import guesses without trying.
+        if (!_services.Downloads.IsInstalled(Core.Downloads.AssetManifest.DosBoxPure))
+        {
+            Report("Downloading DOSBox Pure core…", busy: true);
+            var core = await Task.Run(() => _services.Downloads.DownloadAsync(Core.Downloads.AssetManifest.DosBoxPure));
+            if (!core.Success)
+                _services.SystemLog.Info($"Core download before import failed: {core.Error}");
+        }
+        // A dropped folder of games imports game by game; a cue's .bin tracks go in with the cue.
+        var dropped = paths.ToList();
+        var all = await Task.Run(() => Core.Import.CollectionScanner.Expand(dropped));
+        var isDisc = (string p) => File.Exists(p) && Core.Import.ImportPipeline.IsDiscFile(p);
+        var discFiles = Core.Import.ImportPipeline.WithoutCueTracks(all.Where(isDisc)).ToHashSet();
+        var singles = all.Where(p => !isDisc(p)).ToList();
         var discSets = new List<IReadOnlyList<string>>();
         foreach (var set in Core.Import.ImportPipeline.GroupDiscSets(discFiles))
         {
@@ -387,17 +407,21 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         bool hadError = false;
-        string? installHint = null;
-        string? warning = null;
+        var imported = new List<Core.Import.ImportResult>();
+        string? discSetHint = null;
+        var total = discSets.Count + singles.Count;
+        var index = 0;
+        string Progress(string what) => total > 1 ? $"Importing {++index} of {total}: {what}…" : $"Importing {what}…";
 
         foreach (var set in discSets)
         {
-            Report($"Importing {set.Count}-disc game…", busy: true);
+            Report(Progress($"{set.Count}-disc game"), busy: true);
             var result = await _services.Import.ImportDiscSetAsync(set);
             if (result.Success && result.GameboxPath is not null)
             {
                 _services.Library.UpsertFromGamebox(result.GameboxPath);
-                installHint = $"Imported a {set.Count}-disc game — open it to install, swapping discs from the in-game menu.";
+                imported.Add(result);
+                discSetHint = $"Imported {result.Title} ({set.Count} discs) — open it to install, swapping discs from the in-game menu.";
             }
             else
             {
@@ -410,15 +434,13 @@ public sealed partial class MainViewModel : ObservableObject
         foreach (var path in singles)
         {
             var name = Path.GetFileName(path.TrimEnd('\\', '/'));
-            Report($"Importing {name}…", busy: true);
+            Report(Progress(name), busy: true);
             var result = await _services.Import.ImportAsync(path);
             if (result.Success && result.GameboxPath is not null)
             {
                 _services.Library.UpsertFromGamebox(result.GameboxPath);
-                if (result.Warning is not null)
-                    warning = result.Warning;
-                else if (result.Classification == Core.Import.ImportClassification.NeedsInstall)
-                    installHint = $"Imported {name} — open it to install (the disc is mounted as D:).";
+                imported.Add(result);
+                _services.SystemLog.Info($"Imported [{path}]: {Core.Import.ImportSummary.Describe(result)}");
             }
             else
             {
@@ -436,14 +458,21 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
-        if (warning is not null)
-            Report(warning, busy: false);
-        else if (installHint is not null)
-            Report(installHint, busy: false);
+        // What import made of each game: recognised by the catalog, or which program it guessed —
+        // so the user knows when Choose program… is needed.
+        var summary = imported.Count == 1 && discSetHint is not null ? discSetHint
+            : imported.Count > 0 ? Core.Import.ImportSummary.Describe(imported)
+            : null;
+        if (summary is not null)
+            Report(summary, busy: false);
         else
             ClearStatus();
 
         await FetchMissingArtAsync();
+
+        // The art sweep reports its own progress and clears the bar; put the import summary back.
+        if (summary is not null)
+            Report(summary, busy: false);
     }
 
     public bool HasSelection => Games.Any(g => g.IsSelected);
@@ -483,7 +512,6 @@ public sealed partial class MainViewModel : ObservableObject
         LoadLibrary();
     }
 
-    /// <summary>Fetch box covers for any games missing one, updating each tile as it arrives.</summary>
     /// <summary>Set a game's box art from dropped image bytes (re-encoded to PNG).</summary>
     public void SetBoxArt(GameTile tile, byte[] imageBytes)
     {
@@ -499,6 +527,14 @@ public sealed partial class MainViewModel : ObservableObject
         {
             Report($"Couldn't set box art: {ex.Message}", busy: false);
         }
+    }
+
+    /// <summary>Set the cover the user picked, and show it even where the 3D box was shown before.</summary>
+    public void ChooseBoxArt(GameTile tile, byte[] imageBytes)
+    {
+        SetBoxArt(tile, imageBytes);
+        if (tile.Shows3D)
+            SetGameBoxStyle(tile, BoxStyle.TwoD);
     }
 
     // Normalize whatever was dropped (JPG/GIF/BMP/…) to PNG so box-front.png is always a real PNG.
@@ -634,6 +670,74 @@ public sealed partial class MainViewModel : ObservableObject
         catch { /* rename is best-effort; the metadata still landed */ }
     }
 
+    /// <summary>Once per library: look up again every game that shows the same cover as a game with
+    /// another title, and replace its cover, 3D box, details and video. A game keeps what it has when no
+    /// other cover is found.</summary>
+    public async Task RepairSharedCoversAsync()
+    {
+        if (_services.Settings.SharedCoversRepaired)
+            return;
+
+        var tiles = Games.ToList();
+        var shared = await Task.Run(() => Core.Library.SharedCovers.Find(tiles, t => t.Title, t => t.BoxFrontPath));
+        var failed = 0;
+        var replaced = 0;
+        if (shared.Count > 0)
+        {
+            await Task.Run(_services.ArtCache.RemoveSharedCovers);
+            Report("Correcting covers shared by several games…", busy: true);
+            await RunArtBatchAsync(shared, async tile =>
+            {
+                try
+                {
+                    if (await ReplaceCoverAsync(tile))
+                        Interlocked.Increment(ref replaced);
+                }
+                catch (Exception ex)
+                {
+                    Interlocked.Increment(ref failed);
+                    _services.SystemLog.Info($"Shared covers: {tile.Title}: {ex.Message}");
+                }
+            }, static () => { });
+            ClearStatus();
+        }
+
+        _services.SystemLog.Info($"Shared covers: {shared.Count} games checked, {replaced} replaced, {failed} failed.");
+        if (failed > 0)
+            return; // offline or the service is down: try again at the next start
+        _services.Settings.SharedCoversRepaired = true;
+        _services.SettingsStore.Save(_services.Settings);
+    }
+
+    // Look a game up again and replace everything the old match brought. False when nothing changed.
+    private async Task<bool> ReplaceCoverAsync(GameTile tile)
+    {
+        var title = tile.Title;
+        var before = await File.ReadAllBytesAsync(tile.BoxFrontPath);
+        if (await _services.Art.FetchBoxFrontAsync(title, tile.MediaDir) is null)
+            return false;
+        _services.ArtCache.Stash(title, tile.BoxFrontPath);
+        var after = await File.ReadAllBytesAsync(tile.BoxFrontPath);
+        if (before.SequenceEqual(after))
+            return false;
+
+        if (tile.Has3D && await _services.Art.FetchBox3DAsync(title, tile.MediaDir) is null)
+            File.Delete(tile.Box3DPath); // it shows the other game
+        var video = Path.Combine(_services.Paths.SnapsDir, MainWindow.SnapKeyFor(tile) + ".mp4");
+        if (File.Exists(video))
+            File.Delete(video);
+
+        var root = tile.Game.GameboxPath;
+        if (await _services.Art.FetchMetadataAsync(title) is { IsEmpty: false } md)
+        {
+            _services.Store.WriteMetadata(root, md);
+            _services.ArtCache.StashMetadata(title, Path.Combine(root, "metadata.json"));
+            AdoptCanonicalName(tile, root, md.Name);
+        }
+        OnUI(tile.LoadCover);
+        return true;
+    }
+
     public async Task FetchMissingArtAsync()
     {
         var pending = Games.Where(t => t.Cover is null).ToList();
@@ -668,6 +772,7 @@ public sealed partial class MainViewModel : ObservableObject
                 OnUI(() => Report($"Fetching box art… ({n} of {total})", busy: true));
         });
 
+        _services.SystemLog.Info($"Box art: {pending.Count(t => File.Exists(t.BoxFrontPath))} of {total} missing covers found.");
         ClearStatus();
     }
 

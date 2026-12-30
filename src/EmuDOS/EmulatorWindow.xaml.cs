@@ -93,6 +93,11 @@ public partial class EmulatorWindow : Window, IEngineHost, IInputSource
     private double _sensitivity = MouseSensitivity;
     private double _dpiScale = 1.0;
     private bool _mouseLocked;
+    private bool _autoLockArmed = true; // the next real mouse movement over the game locks the mouse
+    private readonly KeyChord _fullscreenKey;
+    private bool _fullscreen;
+    private WindowState _windowedState = WindowState.Normal;
+    private Size _windowedSize; // the window's size before it went fullscreen
     private bool _mouseLeft;
     private bool _mouseRight;
     private DispatcherTimer? _hintTimer;
@@ -121,6 +126,7 @@ public partial class EmulatorWindow : Window, IEngineHost, IInputSource
         _rewindKey = ParseKey(settings.RewindKey, Key.F4);
         _shaderCycleKey = ParseKey(settings.ShaderCycleKey, Key.F3);
         _fpsKey = ParseKey(settings.FpsOverlayKey, Key.F1);
+        _fullscreenKey = KeyChord.Parse(settings.FullscreenKey) ?? new KeyChord(Key.Enter, ModifierKeys.Alt);
         _fpsTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _fpsTimer.Tick += (_, _) =>
         {
@@ -152,6 +158,9 @@ public partial class EmulatorWindow : Window, IEngineHost, IInputSource
             Width = savedW;
             Height = savedH;
         }
+        _windowedSize = new Size(Width, Height);
+        if (state.Fullscreen)
+            EnterFullscreen(); // remembered per game
 
         _session = engine.CreateSession(instance, this);
         if (initialState is not null)
@@ -165,7 +174,11 @@ public partial class EmulatorWindow : Window, IEngineHost, IInputSource
         _session.Start();
         _dpiScale = VisualTreeHelper.GetDpi(this).DpiScaleX;
         _mouseScale = _dpiScale * _sensitivity;
-        Deactivated += (_, _) => { if (_mouseLocked) ToggleMouseLock(); };
+        Deactivated += (_, _) =>
+        {
+            SetMouseLock(false);
+            _autoLockArmed = true; // coming back to the game locks the mouse again
+        };
         Dispatcher.BeginInvoke(() =>
         {
             Activate();
@@ -498,6 +511,13 @@ public partial class EmulatorWindow : Window, IEngineHost, IInputSource
         }
 
         // Bound hotkeys are handled here and not forwarded to the game.
+        if (effective == _fullscreenKey.Key && Keyboard.Modifiers == _fullscreenKey.Modifiers)
+        {
+            if (!e.IsRepeat)
+                ToggleFullscreen();
+            e.Handled = true;
+            return;
+        }
         if (effective == _screenshotKey)
         {
             CaptureScreenshot();
@@ -815,6 +835,14 @@ public partial class EmulatorWindow : Window, IEngineHost, IInputSource
             return;
         }
 
+        // Lock on real movement over the game: a position change. WPF also raises this event when the
+        // window moves under a mouse that is standing still.
+        if (_autoLockArmed && IsActive && _lastMouse is { } previous && previous != pos)
+        {
+            SetMouseLock(true);
+            return;
+        }
+
         if (_lastMouse is { } last)
         {
             lock (_inputLock)
@@ -829,11 +857,21 @@ public partial class EmulatorWindow : Window, IEngineHost, IInputSource
 
     private void OnMouseButton(object sender, MouseButtonEventArgs e)
     {
-        // Middle button is the host lock toggle (not forwarded to the game).
+        // Middle button releases the lock (never forwarded to the game).
         if (e.ChangedButton == MouseButton.Middle)
         {
-            if (e.ButtonState == MouseButtonState.Pressed)
+            if (e.ButtonState == MouseButtonState.Pressed && _mouseLocked)
                 ToggleMouseLock();
+            e.Handled = true;
+            return;
+        }
+
+        // Any other click into an unlocked game locks the mouse again. That click is not passed on, so
+        // the game never sees a stray button press.
+        if (!_mouseLocked && e.ButtonState == MouseButtonState.Pressed)
+        {
+            Focus();
+            SetMouseLock(true);
             e.Handled = true;
             return;
         }
@@ -860,10 +898,23 @@ public partial class EmulatorWindow : Window, IEngineHost, IInputSource
         e.Handled = true;
     }
 
+    // The mouse locks by itself on the first movement over the game, on a click into an unlocked game,
+    // or with the hotkey. It unlocks with a middle-click, the hotkey, or when the window loses focus.
     private void ToggleMouseLock()
     {
-        _mouseLocked = !_mouseLocked;
-        if (_mouseLocked)
+        bool locking = !_mouseLocked;
+        SetMouseLock(locking);
+        if (!locking)
+            _autoLockArmed = false; // a deliberate release stays released until the user clicks back in
+    }
+
+    private void SetMouseLock(bool locked)
+    {
+        if (_mouseLocked == locked)
+            return;
+        _mouseLocked = locked;
+        _lastMouse = null; // forget the old position so the next move isn't a giant jump
+        if (locked)
         {
             Cursor = Cursors.None;
             CaptureMouse();
@@ -874,8 +925,43 @@ public partial class EmulatorWindow : Window, IEngineHost, IInputSource
         {
             ReleaseMouseCapture();
             Cursor = Cursors.Arrow;
-            ShowHint("Mouse unlocked");
+            lock (_inputLock)
+                _mouseLeft = _mouseRight = false; // a button held at the release would stay down in the game
+            ShowHint("Mouse unlocked — click the game to lock again", 1.8);
         }
+    }
+
+    private void ToggleFullscreen()
+    {
+        if (_fullscreen)
+        {
+            _fullscreen = false;
+            WindowState = WindowState.Normal;
+            WindowStyle = WindowStyle.SingleBorderWindow;
+            ResizeMode = ResizeMode.CanResize;
+            WindowState = _windowedState;
+            ShowHint("Windowed");
+        }
+        else
+        {
+            _windowedState = WindowState == WindowState.Maximized ? WindowState.Maximized : WindowState.Normal;
+            _windowedSize = WindowState == WindowState.Normal ? new Size(ActualWidth, ActualHeight) : RestoreBounds.Size;
+            EnterFullscreen();
+            ShowHint($"Fullscreen — {_fullscreenKey} returns to a window", 2.5);
+        }
+        if (_mouseLocked)
+            WarpToCentre();
+    }
+
+    // Borderless and maximized. The border has to go first: a window that is already maximized with one
+    // keeps clear of the taskbar.
+    private void EnterFullscreen()
+    {
+        _fullscreen = true;
+        WindowState = WindowState.Normal;
+        WindowStyle = WindowStyle.None;
+        ResizeMode = ResizeMode.NoResize;
+        WindowState = WindowState.Maximized;
     }
 
     private void WarpToCentre()
@@ -900,9 +986,11 @@ public partial class EmulatorWindow : Window, IEngineHost, IInputSource
             BitmapSource source = _bitmap.Clone();
             source.Freeze();
 
-            var dir = new Core.Library.Gamebox(_instance.GameboxPath).ScreenshotsDir;
+            var services = ((App)Application.Current).Services;
+            var dir = Core.Library.MediaFolders.ForCapture(services.Settings.ScreenshotFolder,
+                services.Paths.ScreenshotsDir, new Core.Library.Gamebox(_instance.GameboxPath).ScreenshotsDir);
             System.IO.Directory.CreateDirectory(dir);
-            var path = System.IO.Path.Combine(dir, $"{SafeName(_instance.Profile.Title)} {DateTime.Now:yyyy-MM-dd HH-mm-ss}.png");
+            var path = System.IO.Path.Combine(dir, Core.Library.MediaFolders.FileName(_instance.Profile.Title, DateTime.Now, ".png"));
 
             var encoder = new PngBitmapEncoder();
             encoder.Frames.Add(BitmapFrame.Create(source));
@@ -947,9 +1035,10 @@ public partial class EmulatorWindow : Window, IEngineHost, IInputSource
             return;
         }
 
-        var dir = new Core.Library.Gamebox(_instance.GameboxPath).VideosDir;
+        var dir = Core.Library.MediaFolders.ForCapture(services.Settings.VideoFolder,
+            services.Paths.VideosDir, new Core.Library.Gamebox(_instance.GameboxPath).VideosDir);
         System.IO.Directory.CreateDirectory(dir);
-        var path2 = System.IO.Path.Combine(dir, $"{SafeName(_instance.Profile.Title)} {DateTime.Now:yyyy-MM-dd HH-mm-ss}.mp4");
+        var path2 = System.IO.Path.Combine(dir, Core.Library.MediaFolders.FileName(_instance.Profile.Title, DateTime.Now, ".mp4"));
 
         _recorder = new Core.Media.RecordingService(ffmpeg);
         int dispW = (int)Screen.ActualWidth & ~1, dispH = (int)Screen.ActualHeight & ~1; // even dims for the encoder
@@ -966,7 +1055,7 @@ public partial class EmulatorWindow : Window, IEngineHost, IInputSource
             return;
         }
         RecIndicator.Visibility = Visibility.Visible;
-        ShowHint("Recording started — F9 to stop", 1.5);
+        ShowHint($"Recording started — {_recordKey} to stop", 1.5);
     }
 
     private CheatWindow? _cheatWindow;
@@ -986,8 +1075,6 @@ public partial class EmulatorWindow : Window, IEngineHost, IInputSource
         ShowHint("Cheat engine opened (F11)");
     }
 
-    private static string SafeName(string title) =>
-        string.Concat(title.Select(c => System.IO.Path.GetInvalidFileNameChars().Contains(c) ? '_' : c)).Trim();
 
     // Quick save/load use slot 0; the session writes state0.sav into the gamebox's saves folder.
     // F5 writes a NEW save state each time (never overwrites); F8 loads the newest.
@@ -1168,8 +1255,9 @@ public partial class EmulatorWindow : Window, IEngineHost, IInputSource
     {
         try
         {
-            var size = WindowState == WindowState.Normal
-                ? new Size(ActualWidth, ActualHeight)
+            // A fullscreen window measures the screen; keep the windowed size for the next launch.
+            var size = _fullscreen ? _windowedSize
+                : WindowState == WindowState.Normal ? new Size(ActualWidth, ActualHeight)
                 : RestoreBounds.Size;
 
             var store = ((App)Application.Current).Services.Store;
@@ -1177,6 +1265,7 @@ public partial class EmulatorWindow : Window, IEngineHost, IInputSource
             {
                 WindowWidth = (int)size.Width,
                 WindowHeight = (int)size.Height,
+                Fullscreen = _fullscreen,
             };
 
             var launched = CapturedLaunch();

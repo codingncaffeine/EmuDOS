@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
     <ProjectReference Include="..\EmuDOS.Core\EmuDOS.Core.csproj" />
@@ -20,8 +20,7 @@
 
   <!-- App-owned art embedded in the exe (the shelf backdrop). -->
   <ItemGroup>
-    <Resource Include="..\..\Assets\bookshelf.png" Link="Assets\bookshelf.png" />
-    <Resource Include="..\..\Assets\bookshelf2.png" Link="Assets\bookshelf2.png" />
+    <Resource Include="Assets\shelf-*.jpg" />
   </ItemGroup>
 
   <!-- MT-32 LCD: the Roland unit photo (the dots are rendered by Mt32LcdControl). -->

@@ -12,12 +12,12 @@ Inspired by [Boxer](http://boxerapp.com/) for the Mac, built Windows-first.
 
 ## Highlights
 
-- **Bookshelf library** — your games as box art on a shelf; hover a box to preview its gameplay video in a retro monitor, and press <kbd>Ctrl</kbd>+<kbd>F</kbd> to search and filter. Drop a folder, `.zip`, or CD image to import.
-- **2D & 3D box art** — downloaded automatically (ScreenScraper, with a SteamGridDB fallback); choose 2D or 3D per game or library-wide, or drop in your own cover. Logos, marquees, maps and screenshots download from the Manage window's Extras tab.
+- **Bookshelf library** — your games as box art on a shelf that resizes with the window and comes in four wood finishes; hover a box to preview its gameplay video in a retro monitor, and press <kbd>Ctrl</kbd>+<kbd>F</kbd> to search and filter. Drop a folder, `.zip`, or CD image to import, or a whole folder of games at once.
+- **2D & 3D box art** — downloaded automatically from ScreenScraper, the libretro thumbnails, and SteamGridDB. If you don't like a cover, right-click the game and pick another from every source, or drop in your own. Choose 2D or 3D per game or library-wide. Logos, marquees, maps and screenshots download from the Manage window's Extras tab.
 - **Just-works settings** — a curated catalog applies known-good DOSBox options on import; everything is overridable per game and survives updates.
 - **Discs & Windows** — multi-disc games, disc swapping, and installing/booting a full Windows 9x.
 - **Roland MT-32** — drop the ROMs in and MT-32 games use them, with an on-screen dot-matrix LCD.
-- **Save states**, **screenshots/recording**, **mouse lock**, and a **smart launcher** that picks the right program.
+- **Save states**, **screenshots/recording**, **automatic mouse lock**, **fullscreen** (Alt+Enter, remembered for each game), and a **smart launcher** that picks the right program and learns the game's program after you run its installer.
 - **Cloud save sync** — back up your save states and notes to your own private GitHub repo, with optional passphrase encryption, synced automatically at launch.
 - **CRT shaders** — download the libretro slang shader collection (CRT, scanlines, monochrome monitors); GPU-accelerated, switched live in-game and remembered per game, and captured in screenshots and recordings.
 - **Hardware 3dfx** — Voodoo/Glide games render through hardware OpenGL for a sharp, accelerated picture.
@@ -40,7 +40,7 @@ Building from source (the .NET 10 SDK) is covered in **[How It Works → Buildin
 |---|---|
 | `src/EmuDOS` | WPF app — the shelf UI and emulator window |
 | `src/EmuDOS.Core` | libretro host, dosbox_pure interop, render/input/audio, import, catalog |
-| `src/EmuDOS.Metadata` | box art & manual sources (ScreenScraper, SteamGridDB, Internet Archive) |
+| `src/EmuDOS.Metadata` | box art & manual sources (ScreenScraper, libretro thumbnails, SteamGridDB, Internet Archive) |
 | `src/native/mt32` | the MT-32 synth shim (C over munt) — see the [wiki](https://github.com/codingncaffeine/EmuDOS/wiki/How-It-Works) |
 | `tests/EmuDOS.Tests` | unit tests |
 
@@ -61,7 +61,7 @@ EmuDOS stands on the work of others, with thanks:
 - **[VLC / LibVLC](https://www.videolan.org/)** by VideoLAN — plays the game-card video snaps.
 - **[librashader](https://github.com/SnowflakePowered/librashader)** by Snowflake — runs the libretro/RetroArch slang shaders on the GPU.
 - **[libretro slang shaders](https://github.com/libretro/slang-shaders)** — the downloadable CRT / scanline / monitor shader collection.
-- **[ScreenScraper](https://www.screenscraper.fr/)**, **[SteamGridDB](https://www.steamgriddb.com/)**, and the **[Internet Archive](https://archive.org/)** — box art and manuals.
+- **[ScreenScraper](https://www.screenscraper.fr/)**, the **[libretro thumbnails](https://github.com/libretro-thumbnails/libretro-thumbnails)**, **[SteamGridDB](https://www.steamgriddb.com/)**, and the **[Internet Archive](https://archive.org/)** — box art and manuals.
 
 ## Third-party components
 
@@ -71,7 +71,7 @@ EmuDOS stands on the work of others, with thanks:
 - **LibVLC** — LGPL 2.1; bundled (via LibVLCSharp) to play the game-card video snaps.
 - **librashader** (Snowflake) — MPL-2.0; downloaded at runtime to run the slang shaders, never bundled.
 - **libretro slang shaders** — community shader collection (various open-source licenses); downloaded on demand from the Downloads tab, never bundled.
-- Box art / manuals come from **ScreenScraper**, **SteamGridDB**, and the **Internet Archive** via their APIs.
+- Box art / manuals come from **ScreenScraper**, the **libretro thumbnails**, **SteamGridDB**, and the **Internet Archive** via their APIs.
 
 > Rebuilding the bundled MT-32 synth DLL is covered in the [wiki](https://github.com/codingncaffeine/EmuDOS/wiki/How-It-Works#building-the-mt-32-shim-optional).
 

@@ -13,13 +13,13 @@ namespace EmuDOS.Core.Import;
 /// <see cref="ProfileResolver"/> is supplied, a recognized game is enriched with its curated
 /// config on the way in.
 /// </summary>
-public sealed class ImportPipeline(AppPaths paths, GameboxStore store, ProfileResolver? resolver = null)
+public sealed class ImportPipeline(AppPaths paths, GameboxStore store, ProfileResolver? resolver = null,
+                                    ITrialBooter? trialBooter = null)
     : IImportPipeline
 {
     private static readonly string[] ArchiveExtensions = [".zip", ".rar", ".7z"];
     private static readonly string[] DiscImageExtensions = [".iso", ".cue", ".bin", ".chd"];
     private static readonly string[] ExecutableExtensions = [".exe", ".com", ".bat"];
-    private static readonly string[] InstallerStems = ["install", "setup", "inst", "instalar"];
 
     public async Task<ImportResult> ImportAsync(
         string sourcePath,
@@ -65,6 +65,8 @@ public sealed class ImportPipeline(AppPaths paths, GameboxStore store, ProfileRe
             string? chosen;
             GameProfile profile;
             string? warning = null;
+            var launchSource = LaunchSource.None;
+            var recognized = false;
 
             if (discMount is not null)
             {
@@ -106,6 +108,7 @@ public sealed class ImportPipeline(AppPaths paths, GameboxStore store, ProfileRe
                 {
                     classification = ImportClassification.ReadyToPlay;
                     chosen = autoStart;
+                    launchSource = LaunchSource.AutoBoot;
                     profile = new GameProfile { Title = title, SourceMedia = media, Launch = new LaunchSpec { Executable = chosen } };
                 }
                 // A zip/folder that is essentially just a CD image (a disc image present, with no
@@ -122,11 +125,13 @@ public sealed class ImportPipeline(AppPaths paths, GameboxStore store, ProfileRe
                 }
                 else
                 {
-                    (classification, chosen) = Classify(executables, title);
+                    (classification, chosen) = ExecutableGuesser.Guess(executables, title, box.ContentDir);
                     // Follow a hardcoded-path launcher .bat to the real exe (eXoDOS-style shims that
                     // assume a fixed install path which breaks once imported into a subfolder).
                     if (chosen is not null)
                         chosen = DosExecutables.ResolveBatRedirect(box.ContentDir, chosen);
+                    if (chosen is not null)
+                        launchSource = LaunchSource.Guess;
                     profile = new GameProfile
                     {
                         Title = title,
@@ -136,13 +141,22 @@ public sealed class ImportPipeline(AppPaths paths, GameboxStore store, ProfileRe
                 }
             }
 
-            // Enrich with curated config if the catalog recognizes the content (not for raw discs).
+            // Enrich with curated config if the catalog recognizes the content (not for raw discs): its
+            // settings apply, and its program replaces the guessed one when the content has it.
             if (resolver is not null && discMount is null)
             {
-                var contentFiles = Directory.EnumerateFiles(box.ContentDir, "*", SearchOption.AllDirectories)
-                    .Select(Path.GetFileName)
-                    .Where(n => !string.IsNullOrEmpty(n))!;
-                profile = resolver.Resolve(profile, contentFiles!);
+                var contentPaths = Directory.EnumerateFiles(box.ContentDir, "*", SearchOption.AllDirectories)
+                    .Select(f => Path.GetRelativePath(box.ContentDir, f).Replace('/', '\\'))
+                    .ToList();
+                var resolution = resolver.Resolve(profile, contentPaths);
+                profile = resolution.Profile;
+                recognized = resolution.Recognized;
+                if (resolution.Executable is not null)
+                {
+                    chosen = resolution.Executable;
+                    classification = ImportClassification.ReadyToPlay;
+                    launchSource = LaunchSource.Catalog;
+                }
             }
 
             // eXoDOS games ship a DOSBOX.BAT that is the authoritative launch recipe (mount the disc,
@@ -153,6 +167,22 @@ public sealed class ImportPipeline(AppPaths paths, GameboxStore store, ProfileRe
             {
                 profile = profile with { Launch = exoLaunch };
                 chosen = null;
+                launchSource = LaunchSource.PackageScript;
+            }
+
+            // A weak guess gets a short trial boot: a candidate that drops straight back to DOS (a usage
+            // message, "run SETUP first", a tool) gives way to the next one that keeps running.
+            IReadOnlyList<string> trialRejected = [];
+            if (trialBooter is not null && discMount is null && launchSource == LaunchSource.Guess
+                && classification == ImportClassification.ReadyToPlay && profile.Launch.PreCommands.Count == 0)
+            {
+                var trial = await TrialPickAsync(box.ContentDir, executables, title, cancellationToken);
+                if (trial.Winner is { } winner)
+                {
+                    chosen = DosExecutables.ResolveBatRedirect(box.ContentDir, winner);
+                    profile = profile with { Launch = profile.Launch with { Executable = chosen } };
+                }
+                trialRejected = trial.Rejected;
             }
 
             // A folder/zip game with its own files PLUS a bundled CD image (e.g. a cd\*.cue) needs
@@ -165,6 +195,9 @@ public sealed class ImportPipeline(AppPaths paths, GameboxStore store, ProfileRe
             profile = EnsureBundledDiscMounted(profile, box.ContentDir);
 
             store.WriteProfile(gameboxPath, profile);
+            // Launch re-guesses the program every time; a trial boot's verdict has to outlive that.
+            if (trialRejected.Count > 0 && chosen is not null)
+                store.WriteState(gameboxPath, store.ReadState(gameboxPath) with { LearnedExecutable = chosen });
 
             return new ImportResult
             {
@@ -174,6 +207,10 @@ public sealed class ImportPipeline(AppPaths paths, GameboxStore store, ProfileRe
                 Executables = executables,
                 ChosenExecutable = chosen,
                 Warning = warning,
+                Title = profile.Title,
+                CatalogRecognized = recognized,
+                LaunchSource = launchSource,
+                TrialRejected = trialRejected,
             };
         }
         catch (Exception ex)
@@ -260,7 +297,7 @@ public sealed class ImportPipeline(AppPaths paths, GameboxStore store, ProfileRe
         string.Concat(name.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
 
     private static readonly System.Text.RegularExpressions.Regex DiscMarker = new(
-        @"[\s_\-]*[\(\[]?\s*(disc|disk|cd|dvd)\s*\d+\s*[\)\]]?\s*$",
+        @"[\s_\-]*[\(\[]?\s*(disc|disk|cd|dvd)\s*\d+(\s*of\s*\d+)?\s*[\)\]]?\s*$",
         System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
 
     /// <summary>Whether a path is a disc image we know how to mount.</summary>
@@ -270,6 +307,25 @@ public sealed class ImportPipeline(AppPaths paths, GameboxStore store, ProfileRe
     /// <summary>A title with a trailing disc marker ("(Disc 2)", "CD1", "- Disk 3") removed.</summary>
     public static string StripDiscMarker(string name) =>
         string.IsNullOrEmpty(name) ? string.Empty : DiscMarker.Replace(name, string.Empty).Trim();
+
+    /// <summary>The disc images minus the track files a .cue among them references (a cue and its
+    /// .bin are one disc, imported through the cue).</summary>
+    public static IEnumerable<string> WithoutCueTracks(IEnumerable<string> discPaths)
+    {
+        var all = discPaths.ToList();
+        var tracks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var cue in all.Where(p => p.EndsWith(".cue", StringComparison.OrdinalIgnoreCase)))
+        {
+            try
+            {
+                var dir = Path.GetDirectoryName(cue) ?? string.Empty;
+                foreach (var track in CueReferencedFiles(cue))
+                    tracks.Add(Path.GetFullPath(Path.Combine(dir, track)));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+        return all.Where(p => !tracks.Contains(Path.GetFullPath(p)));
+    }
 
     /// <summary>Group disc-image paths into per-game sets by their disc-marker-stripped name, so a
     /// bundle like "Game (Disc 1).iso" + "Game (Disc 2).iso" lands as one multi-disc game.</summary>
@@ -289,9 +345,7 @@ public sealed class ImportPipeline(AppPaths paths, GameboxStore store, ProfileRe
         string? gameboxPath = null;
         try
         {
-            var title = StripDiscMarker(Path.GetFileNameWithoutExtension(discPaths[0]));
-            if (string.IsNullOrWhiteSpace(title))
-                title = "Untitled";
+            var title = TitleCleaner.Clean(StripDiscMarker(Path.GetFileNameWithoutExtension(discPaths[0])));
 
             gameboxPath = AllocateGameboxPath(title);
             var box = new Gamebox(gameboxPath);
@@ -311,6 +365,7 @@ public sealed class ImportPipeline(AppPaths paths, GameboxStore store, ProfileRe
                 Success = true,
                 GameboxPath = gameboxPath,
                 Classification = ImportClassification.NeedsInstall,
+                Title = title,
             };
         }
         catch (Exception ex)
@@ -335,12 +390,13 @@ public sealed class ImportPipeline(AppPaths paths, GameboxStore store, ProfileRe
         }
     }
 
-    private static string DeriveTitle(string sourcePath)
+    /// <summary>The title an import gets from the dropped folder or archive name.</summary>
+    public static string DeriveTitle(string sourcePath)
     {
         var name = Directory.Exists(sourcePath)
             ? new DirectoryInfo(sourcePath).Name
             : Path.GetFileNameWithoutExtension(sourcePath);
-        return string.IsNullOrWhiteSpace(name) ? "Untitled" : name;
+        return TitleCleaner.Clean(name);
     }
 
     private string AllocateGameboxPath(string title)
@@ -530,47 +586,45 @@ public sealed class ImportPipeline(AppPaths paths, GameboxStore store, ProfileRe
         return destName;
     }
 
-    private static (ImportClassification, string?) Classify(List<string> executables, string title)
+    // Most candidates a trial boot tries (each costs a few seconds of emulation).
+    private const int MaxTrials = 3;
+
+    /// <summary>
+    /// Try the guessed program and, when it goes straight back to DOS, the next candidates. Winner is
+    /// the first that keeps running when it is not the guess (null keeps the guess); Rejected lists
+    /// the candidates that returned to DOS before it. Skipped for a strong guess (an exact title word
+    /// or a known launcher name), a single candidate, or content with a disc image, which the trial
+    /// does not mount.
+    /// </summary>
+    private async Task<(string? Winner, IReadOnlyList<string> Rejected)> TrialPickAsync(
+        string contentDir, IReadOnlyList<string> executables, string title, CancellationToken cancellationToken)
     {
-        // A DOS extender means the real launcher is almost always a .bat that invokes it.
-        bool hasExtender = executables.Any(DosExecutables.IsExtender);
-        var launchable = executables.Where(e => !DosExecutables.IsRuntimeHelper(e)).ToList();
+        if (Directory.EnumerateFiles(contentDir, "*", SearchOption.AllDirectories)
+            .Any(f => RootableDiscExts.Contains(Path.GetExtension(f).ToLowerInvariant())))
+            return (null, []);
+        var candidates = ExecutableGuesser.Candidates(executables, title, contentDir);
+        if (candidates.Count < 2
+            || DosExecutables.TitleMatchStrength(candidates[0], title) == 3
+            || DosExecutables.IsKnownLauncher(candidates[0]))
+            return (null, []);
 
-        var games = launchable.Where(e => !IsInstaller(e)).ToList();
-        if (games.Count > 0)
-            return (ImportClassification.ReadyToPlay, PickBest(games, title, hasExtender));
-
-        var installers = launchable.Where(IsInstaller).ToList();
-        if (installers.Count > 0)
-            return (ImportClassification.NeedsInstall, PickBest(installers, title, hasExtender));
-
-        return (ImportClassification.Unknown, launchable.FirstOrDefault() ?? executables.FirstOrDefault());
+        var rejected = new List<string>();
+        foreach (var candidate in candidates.Take(MaxTrials))
+        {
+            var outcome = await trialBooter!.BootAsync(contentDir, candidate, cancellationToken);
+            if (outcome == TrialOutcome.StillRunning)
+                return rejected.Count == 0 ? (null, []) : (candidate, rejected);
+            if (outcome == TrialOutcome.Unavailable)
+                return (null, []);
+            rejected.Add(candidate);
+        }
+        return (null, []); // every candidate went back to DOS: keep the guess
     }
 
-    private static bool IsInstaller(string relativePath) =>
-        InstallerStems.Contains(Path.GetFileNameWithoutExtension(relativePath).ToLowerInvariant());
-
-    private static string PickBest(List<string> candidates, string title, bool preferBat)
-    {
-        var titled = candidates.FirstOrDefault(c => DosExecutables.TitleMatches(c, title));
-        if (titled is not null)
-            return titled;
-
-        // A canonical launcher (SIERRA.EXE, RUN.BAT, …) beats the generic guesses below — Sierra
-        // games have no title-named exe and would otherwise fall to the largest/first executable.
-        var known = candidates.FirstOrDefault(DosExecutables.IsKnownLauncher);
-        if (known is not null)
-            return known;
-
-        // Extender-based game (e.g. DOS/4GW): the launcher batch is the right target, not the raw exe.
-        if (preferBat
-            && candidates.FirstOrDefault(c => c.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)) is { } bat)
-            return bat;
-
-        // Prefer a real .exe over a bundled utility (patcher, prep wizard, …) when guessing.
-        var exes = candidates.Where(c => c.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)).ToList();
-        return exes.FirstOrDefault(c => !DosExecutables.IsLikelyUtility(c))
-            ?? exes.FirstOrDefault()
-            ?? candidates[0];
-    }
+    /// <summary>The executable heuristics alone (see <see cref="ExecutableGuesser"/>), as import applies
+    /// them before the catalog is consulted. Without a content folder, file sizes are unknown.</summary>
+    public static (ImportClassification Classification, string? Executable) GuessExecutable(
+        IReadOnlyList<string> executables, string title, string? contentDir = null,
+        IReadOnlyDictionary<string, long>? sizes = null) =>
+        ExecutableGuesser.Guess(executables, title, contentDir, sizes);
 }

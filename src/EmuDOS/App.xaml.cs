@@ -9,8 +9,34 @@ public partial class App : Application
 {
     public AppServices Services { get; private set; } = null!;
 
+    private async Task RefreshCatalogAsync()
+    {
+        try
+        {
+            await Services.CatalogReady;
+            var result = await Services.CatalogUpdater.UpdateAsync();
+            if (result.Installed)
+                Services.SystemLog.Info($"Catalog: updated to revision {result.Revision} ({result.Entries} games).");
+            else if (result.Error is not null)
+                Services.SystemLog.Info($"Catalog: update check failed: {result.Error}");
+            else
+                Services.SystemLog.Info($"Catalog: up to date (revision {result.Revision}, {result.Entries} games).");
+        }
+        catch (Exception ex)
+        {
+            Services.SystemLog.Error($"Catalog: update failed: {ex.Message}");
+        }
+    }
+
     protected override async void OnStartup(StartupEventArgs e)
     {
+        // Import trial boot (no window): EmuDOS --trial-boot <core.dll> <content> <program>.
+        if (e.Args is ["--trial-boot", var trialCore, var trialContent, var trialProgram, ..])
+        {
+            Environment.Exit(TrialBootHost.Run(trialCore, trialContent, trialProgram));
+            return;
+        }
+
         base.OnStartup(e);
         CrashLog.Install(this); // record unhandled exceptions (incl. failures during startup below)
         UpdateService.CleanupOldFiles(); // sweep .old/.new left by a previous self-update
@@ -18,6 +44,8 @@ public partial class App : Application
         Core.Audio.Mt32Synth.RegisterNativeResolver(Services.Paths.CoresDir);
         var viewModel = new MainViewModel(Services);
         var window = new MainWindow { DataContext = viewModel };
+        window.RestoreSize();
+        window.ApplyShelfFinish();
         window.Show();
         UiFreezeWatchdog.Instance.Start(Dispatcher); // log UI stalls to ui_freezes.log
 
@@ -37,6 +65,13 @@ public partial class App : Application
 
         // Check GitHub for a newer release and surface it in the bottom bar (best-effort, non-blocking).
         _ = viewModel.CheckForUpdatesAsync();
+
+        // Like the update check, this contacts GitHub only when that is enabled.
+        if (Services.Settings.CheckForUpdates)
+            _ = Task.Run(RefreshCatalogAsync);
+
+        // Earlier versions could give a sequel the cover of another game in its series.
+        await viewModel.RepairSharedCoversAsync();
 
         // Backfill covers for anything already on the shelf without one.
         await viewModel.FetchMissingArtAsync();

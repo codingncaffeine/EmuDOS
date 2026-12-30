@@ -33,9 +33,18 @@ public sealed partial class DownloadRow : ObservableObject
         _status = installed ? "Installed" : "Not installed";
         _statusBrush = installed ? Green : Tan;
         _actionText = installed ? "Re-download" : "Download";
+        _installed = installed;
     }
 
     public DownloadAsset? Asset { get; }
+
+    private bool _installed;
+
+    /// <summary>For custom rows: computes the "installed" status line off the UI thread.</summary>
+    public Func<Task<string>>? InstalledStatus { get; init; }
+
+    /// <summary>The button caption once installed.</summary>
+    public string InstalledAction { get; init; } = "Update";
 
     /// <summary>For custom rows: runs the download, given a progress-text reporter. Null for assets.</summary>
     public Func<Action<string>, Task>? CustomDownload { get; }
@@ -69,7 +78,26 @@ public sealed partial class DownloadRow : ObservableObject
     {
         Status = ok ? "Installed" : $"Failed: {error}";
         StatusBrush = ok ? Green : Red;
-        ActionText = "Update";
+        _installed |= ok;
+        ActionText = _installed ? InstalledAction : "Download";
+    }
+
+    /// <summary>Replace the plain "Installed" with <see cref="InstalledStatus"/> when the row has one.</summary>
+    public async Task RefreshInstalledStatusAsync()
+    {
+        if (InstalledStatus is null || !_installed)
+            return;
+        ActionText = InstalledAction;
+        try
+        {
+            Status = await InstalledStatus();
+            StatusBrush = Green;
+        }
+        catch (Exception ex)
+        {
+            Status = $"Unavailable: {ex.Message}";
+            StatusBrush = Red;
+        }
     }
 
     private static Brush Frozen(byte r, byte g, byte b)

@@ -41,6 +41,42 @@ public partial class MainWindow : Window
 
     private MainViewModel? Vm => DataContext as MainViewModel;
 
+    /// <summary>Show the wood finish chosen in Preferences.</summary>
+    public void ApplyShelfFinish() =>
+        Bookcase.Finish = ShelfFinish.Named(((App)Application.Current).Services.Settings.ShelfFinish);
+
+    /// <summary>Reopen at the size the window had when it was last closed.</summary>
+    public void RestoreSize()
+    {
+        var settings = ((App)Application.Current).Services.Settings;
+        if (settings.WindowWidth >= MinWidth && settings.WindowHeight >= MinHeight)
+        {
+            Width = settings.WindowWidth;
+            Height = settings.WindowHeight;
+        }
+        // Never larger than the screen it opens on.
+        Width = Math.Max(MinWidth, Math.Min(Width, SystemParameters.WorkArea.Width));
+        Height = Math.Max(MinHeight, Math.Min(Height, SystemParameters.WorkArea.Height));
+        if (settings.WindowMaximized)
+            WindowState = WindowState.Maximized;
+    }
+
+    protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+    {
+        base.OnClosing(e);
+        if (e.Cancel)
+            return;
+
+        var services = ((App)Application.Current).Services;
+        var settings = services.Settings;
+        settings.WindowMaximized = WindowState == WindowState.Maximized;
+        var size = WindowState == WindowState.Normal ? new Size(ActualWidth, ActualHeight) : RestoreBounds.Size;
+        if (size is { IsEmpty: false, Width: > 0 })
+            (settings.WindowWidth, settings.WindowHeight) = (size.Width, size.Height);
+        try { services.SettingsStore.Save(settings); }
+        catch (Exception ex) { services.SystemLog.Error($"Couldn't save the window size: {ex.Message}"); }
+    }
+
     private void OnPreferences(object sender, RoutedEventArgs e)
     {
         var services = ((App)Application.Current).Services;
@@ -119,6 +155,13 @@ public partial class MainWindow : Window
         launchParams.Click += (_, _) => EditLaunchParameters(tile);
 
         // ── Artwork / metadata ──
+        var chooseCover = new MenuItem { Header = "🎨  Choose cover…" };
+        chooseCover.Click += (_, _) =>
+        {
+            if (ChooseCoverWindow.Pick(this, services.Art, tile.Title) is { } image)
+                Vm?.ChooseBoxArt(tile, image);
+        };
+
         var boxArt = new MenuItem { Header = "🖼  Download box art" };
         boxArt.Click += async (_, _) => await (Vm?.DownloadArtAsync(tile) ?? Task.CompletedTask);
 
@@ -191,6 +234,7 @@ public partial class MainWindow : Window
         }
 
         menu.Items.Add(new Separator());
+        menu.Items.Add(chooseCover);
         menu.Items.Add(boxArt);
         menu.Items.Add(box3D);
         menu.Items.Add(customArt);
@@ -314,52 +358,57 @@ public partial class MainWindow : Window
         return found;
     }
 
-    /// <summary>The most likely game program among the content's executables — a name matching the
-    /// title, then a .bat launcher when a separate DOS extender is present, then the largest exe (the
-    /// game engine dwarfs config/registration helpers) — skipping installers and setup tools.</summary>
-    private static string? BestGameExecutable(string contentDir, string title)
+    /// <summary>The program EmuDOS learned for the game (after an install, or by a trial boot at
+    /// import), when it is still in the content.</summary>
+    private static string? LearnedProgram(string contentDir, string? installed) =>
+        installed is not null && File.Exists(Path.Combine(contentDir, installed.Replace('\\', '/'))) ? installed : null;
+
+    /// <summary>
+    /// After a session: when it installed the game (new programs in a folder game's content, or on a
+    /// CD game's persisted C: drive), remember the installed program so the next launch starts the
+    /// game instead of the installer. The scan runs off the UI thread.
+    /// </summary>
+    private async Task LearnFromSessionAsync(GameTile tile)
     {
-        var pick = BestGameExecutableCore(contentDir, title);
-        // Follow a hardcoded-path launcher .bat to the real exe, so packaged games whose .bat assumes
-        // a fixed install path still launch in one click.
-        return pick is null ? null : DosExecutables.ResolveBatRedirect(contentDir, pick);
+        var services = ((App)Application.Current).Services;
+        var gameboxPath = tile.Game.GameboxPath;
+        try
+        {
+            var learning = await Task.Run(() =>
+            {
+                var instance = services.Store.Resolve(gameboxPath);
+                var state = services.Store.ReadState(gameboxPath);
+                var learned = Core.Import.InstallLearner.Learn(
+                    instance.ContentPath, instance.SavePath, instance.Profile, state, services.Resolver);
+                if (learned is null)
+                    return null;
+                if (!learned.PinnedAutoBoot)
+                    services.Store.WriteState(gameboxPath, state with { LearnedExecutable = learned.Program });
+                if (learned.Profile is { } adopted)
+                    services.Store.WriteProfile(gameboxPath, adopted);
+                return learned;
+            });
+            if (learning is null)
+                return;
+            var program = learning.Program[(learning.Program.LastIndexOfAny(['\\', '/']) + 1)..];
+            services.SystemLog.Info($"Learned from the install of '{tile.Title}': {learning.Program} (catalog: {learning.Recognized}).");
+            Vm?.Report($"{tile.Title} is installed — it now starts {program}.", busy: false);
+        }
+        catch (Exception ex)
+        {
+            services.SystemLog.Error($"Install learning failed for '{tile.Title}': {ex.Message}");
+        }
     }
 
-    private static string? BestGameExecutableCore(string contentDir, string title)
+    /// <summary>The most likely game program in the content — the same guesser import uses (title,
+    /// known launcher, extender batch, largest program; installers and tools skipped) — or null when
+    /// the content holds no game yet (only an installer, or nothing runnable).</summary>
+    private static string? BestGameExecutable(string contentDir, string title)
     {
-        var candidates = ScanExecutables(contentDir)
-            .Where(e => !IsSetupLike(e) && !DosExecutables.IsRuntimeHelper(e))
-            .ToList();
-        if (candidates.Count == 0)
-            return null;
-
-        // 1. Name matches the title — exact word, substring, initials, or first-word prefix
-        //    (handles abbreviated/truncated exe names). See DosExecutables.TitleMatches.
-        var titled = candidates.FirstOrDefault(e => DosExecutables.TitleMatches(e, title));
-        if (titled is not null)
-            return titled;
-
-        // 2. A canonical launcher (SIERRA.EXE, RUN.BAT, …). Sierra SCI games have no title-named
-        //    exe, so without this they fall to the largest exe — which can be a big utility like a
-        //    DVD-prep wizard rather than the game's own SIERRA.EXE interpreter.
-        var known = candidates.FirstOrDefault(DosExecutables.IsKnownLauncher);
-        if (known is not null)
-            return known;
-
-        // 3. The largest executable — the game engine (often 1+ MB) dwarfs the tens-of-KB
-        //    config/registration/splash helpers. This is the first-launch guess; once the user
-        //    runs the real program from DOS, that capture takes over.
-        //    Bundled utilities (a DVD-prep wizard, a patcher) are ranked last so a big tool never
-        //    outweighs the actual game.
-        static long Size(string p) { try { return new FileInfo(p).Length; } catch { return 0; } }
-        var best = candidates
-            .Select(e => (exe: e, size: Size(Path.Combine(contentDir, e)), util: DosExecutables.IsLikelyUtility(e)))
-            .OrderBy(x => x.util)
-            .ThenByDescending(x => x.size)
-            .FirstOrDefault();
-        return best.size > 0
-            ? best.exe
-            : (candidates.FirstOrDefault(e => e.Contains('\\')) ?? candidates[0]);
+        var (classification, pick) = Core.Import.ExecutableGuesser.Guess(ScanExecutables(contentDir), title, contentDir);
+        return classification == Core.Import.ImportClassification.ReadyToPlay && pick is not null
+            ? Core.Import.DosExecutables.ResolveBatRedirect(contentDir, pick)
+            : null;
     }
 
     private static List<string> OrderedExecutables(GameUserState state, List<string> scanned)
@@ -713,7 +762,7 @@ public partial class MainWindow : Window
         _hoverPlayer?.Stop();
     }
 
-    private static string SnapKeyFor(GameTile tile)
+    internal static string SnapKeyFor(GameTile tile)
     {
         var id = string.IsNullOrWhiteSpace(tile.Game.CanonicalId) ? tile.Title : tile.Game.CanonicalId!;
         return string.Concat(id.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c)).Trim();
@@ -832,54 +881,6 @@ public partial class MainWindow : Window
         _openCard.Show();
     }
 
-    /// <summary>Re-apply a saved calibration layout (manual box positions) by title.</summary>
-    public void LoadSavedLayout()
-    {
-        if (Vm is null)
-            return;
-
-        var path = Path.Combine(@"C:\Users\gamer\source\repos\EmuDOS\local-notes", "layout.json");
-        if (!File.Exists(path))
-            return;
-
-        try
-        {
-            var entries = JsonSerializer.Deserialize<LayoutEntry[]>(File.ReadAllText(path)) ?? [];
-            foreach (var entry in entries)
-            {
-                var tile = Vm.Games.FirstOrDefault(t => t.Title == entry.Title);
-                if (tile is not null)
-                {
-                    tile.ManualLeft = entry.Left;
-                    tile.ManualBottom = entry.Bottom;
-                }
-            }
-
-            FindVisualChild<ShelfPanel>(this)?.InvalidateArrange();
-        }
-        catch
-        {
-            // Calibration file is dev-only; ignore any read/parse trouble.
-        }
-    }
-
-    private sealed record LayoutEntry(string Title, double Left, double Bottom);
-
-    private static T? FindVisualChild<T>(DependencyObject root) where T : DependencyObject
-    {
-        int count = VisualTreeHelper.GetChildrenCount(root);
-        for (int i = 0; i < count; i++)
-        {
-            var child = VisualTreeHelper.GetChild(root, i);
-            if (child is T match)
-                return match;
-            if (FindVisualChild<T>(child) is { } found)
-                return found;
-        }
-
-        return null;
-    }
-
     private void SaveLayout()
     {
         if (Vm is null)
@@ -899,9 +900,7 @@ public partial class MainWindow : Window
             .ThenBy(o => o.Left)
             .ToList();
 
-        var path = Path.Combine(
-            @"C:\Users\gamer\source\repos\EmuDOS\local-notes", "layout.json");
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var path = Path.Combine(((App)Application.Current).Services.Paths.DataRoot, "layout.json");
         File.WriteAllText(path, JsonSerializer.Serialize(placed, new JsonSerializerOptions { WriteIndented = true }));
         Vm.Report($"Saved {placed.Count} box positions to layout.json.", busy: false);
     }
@@ -1104,17 +1103,25 @@ public partial class MainWindow : Window
         }
         else
         {
-            // Pick the executable. Order: an explicit Run/picker choice this launch, then a program
-            // the user *deliberately* picked before, then auto-detect the game (title / extender-
-            // launcher .bat / largest exe), then the configured guess. The import/curated guess is
-            // often a config tool (COMMIT/SETMAIN) or extender (DOS4GW), so it ranks last — and a
-            // stale auto-value never wins because only the picker sets ExecutableIsUserChoice.
+            // Pick the executable. Order: an explicit Run/picker choice this launch, then a program the
+            // user deliberately picked before, then the last program run from DOS, then the curated
+            // catalog's program when the content has it, then auto-detect (title / extender-launcher
+            // .bat / largest exe), then the configured guess. The detection reads the whole content
+            // folder, so it runs off the UI thread.
             var state = services.Store.ReadState(tile.Game.GameboxPath);
             var configured = instance.Profile.Launch.Executable;
+            var contentDir = Path.Combine(tile.Game.GameboxPath, "content");
+            var title = tile.Title;
             var chosen = executableOverride
                 ?? (state.ExecutableIsUserChoice ? state.LastExecutable : null)
                 ?? state.LastRunProgram
-                ?? BestGameExecutable(Path.Combine(tile.Game.GameboxPath, "content"), tile.Title)
+                ?? await Task.Run(async () =>
+                {
+                    await services.CatalogReady;
+                    return services.Resolver.LaunchExecutable(contentDir, title)
+                        ?? LearnedProgram(contentDir, state.LearnedExecutable)
+                        ?? BestGameExecutable(contentDir, title);
+                })
                 ?? configured;
 
             if (!string.Equals(chosen, configured, StringComparison.OrdinalIgnoreCase))
@@ -1145,7 +1152,9 @@ public partial class MainWindow : Window
             services.Downloads.InstalledPath(AssetManifest.DosBoxPure), services.Paths.SystemDir, hw3dfx);
         services.Library.RecordPlay(tile.Id);
 
-        new EmulatorWindow(engine, instance, tile.Id, loadState) { Owner = this }.Show();
+        var emulator = new EmulatorWindow(engine, instance, tile.Id, loadState) { Owner = this };
+        emulator.Closed += (_, _) => _ = LearnFromSessionAsync(tile);
+        emulator.Show();
         Vm.ClearStatus();
     }
 }

@@ -39,11 +39,17 @@ public partial class PreferencesWindow : Window
         SsPass.Password = services.Settings.ScreenScraperPassword;
         SgdbKey.Text = services.Settings.SteamGridDbKey;
         Use3DBox.IsChecked = services.Settings.Use3DBoxes;
+        ShelfFinishBox.ItemsSource = Controls.ShelfFinish.All;
+        ShelfFinishBox.SelectedItem = Controls.ShelfFinish.Named(services.Settings.ShelfFinish);
 
-        ScreenshotFolderBox.Text = string.IsNullOrWhiteSpace(services.Settings.ScreenshotFolder)
-            ? services.Paths.ScreenshotsDir : services.Settings.ScreenshotFolder;
-        VideoFolderBox.Text = string.IsNullOrWhiteSpace(services.Settings.VideoFolder)
-            ? services.Paths.VideosDir : services.Settings.VideoFolder;
+        // Empty = each game's own gamebox folder. The old global default counts as empty (earlier
+        // versions wrote it back verbatim), so it never masquerades as a folder the user chose.
+        ScreenshotFolderBox.Text = Core.Library.MediaFolders.IsChosen(services.Settings.ScreenshotFolder, services.Paths.ScreenshotsDir)
+            ? services.Settings.ScreenshotFolder : string.Empty;
+        VideoFolderBox.Text = Core.Library.MediaFolders.IsChosen(services.Settings.VideoFolder, services.Paths.VideosDir)
+            ? services.Settings.VideoFolder : string.Empty;
+        ScreenshotHelp.Text = $"Press {Display(services.Settings.ScreenshotKey, "F12")} in-game to capture a screenshot.";
+        RecordHelp.Text = $"Press {Display(services.Settings.RecordKey, "F9")} in-game to start/stop recording. Needs FFmpeg (install it from the Downloads tab).";
         ScreenshotSizeBox.SelectedIndex = services.Settings.ScreenshotOriginalSize ? 0 : 1;
         VideoQualityBox.SelectedIndex = services.Settings.VideoQuality switch { "Low" => 0, "High" => 2, _ => 1 };
 
@@ -60,6 +66,7 @@ public partial class PreferencesWindow : Window
         HotkeyPause.Text = Display(services.Settings.PauseKey, "Pause");
         HotkeyShaderCycle.Text = Display(services.Settings.ShaderCycleKey, "F3");
         HotkeyFps.Text = Display(services.Settings.FpsOverlayKey, "F1");
+        HotkeyFullscreen.Text = Display(services.Settings.FullscreenKey, "Alt+Enter");
 
         VersionText.Text = $"Version {UpdateService.CurrentVersion}";
         CheckUpdatesBox.IsChecked = services.Settings.CheckForUpdates;
@@ -69,8 +76,28 @@ public partial class PreferencesWindow : Window
         UpdateCloudUi();
 
         var downloadRows = AssetManifest.All
+            .Where(a => a != AssetManifest.Catalog)
             .Select(a => new DownloadRow(a, _services.Downloads.IsInstalled(a)))
             .ToList();
+        // The game catalog is built in and refreshes itself from the latest release; the button checks
+        // for a newer one now. Its status line is the installed game count.
+        var catalogRow = new DownloadRow(
+            AssetManifest.Catalog.DisplayName,
+            AssetManifest.Catalog.Description,
+            installed: true,
+            customDownload: async report =>
+            {
+                report("Checking for a newer catalog…");
+                var result = await _services.CatalogUpdater.UpdateAsync();
+                if (result.Error is not null)
+                    throw new InvalidOperationException(result.Error);
+            })
+        {
+            InstalledStatus = CatalogStatusAsync,
+            InstalledAction = "Check for update",
+        };
+        downloadRows.Insert(Math.Min(1, downloadRows.Count), catalogRow);
+        _ = catalogRow.RefreshInstalledStatusAsync();
         // CRT shaders sit right after the controller-names (SDL3) row — same list, custom download.
         var paths = _services.Paths;
         downloadRows.Add(new DownloadRow(
@@ -197,24 +224,42 @@ public partial class PreferencesWindow : Window
         GameOptionsStatus.Text = "Saved — applies next launch.";
     }
 
-    private void OnResetGameOptions(object sender, RoutedEventArgs e)
+    private async void OnResetGameOptions(object sender, RoutedEventArgs e)
     {
         if (_game is null || _profile is null)
             return;
 
-        var contentDir = _services.Store.Resolve(_game.Game.GameboxPath).ContentPath;
-        var names = Directory.Exists(contentDir)
-            ? Directory.EnumerateFiles(contentDir).Select(Path.GetFileName).OfType<string>()
-            : Enumerable.Empty<string>();
-
-        var baseline = _profile with { Origin = ProfileOrigin.Default };
-        var resolved = _services.Resolver.Resolve(baseline, names);
-        _services.Store.WriteProfile(_game.Game.GameboxPath, resolved);
+        // The options this tab edits go back to their defaults, then the catalog's settings apply when
+        // it knows the game. Reads the whole content folder, so off the UI thread.
+        var gameboxPath = _game.Game.GameboxPath;
+        var current = _profile;
+        var resolved = await Task.Run(() =>
+        {
+            var contentDir = _services.Store.Resolve(gameboxPath).ContentPath;
+            var paths = Directory.Exists(contentDir)
+                ? Directory.EnumerateFiles(contentDir, "*", SearchOption.AllDirectories)
+                    .Select(f => Path.GetRelativePath(contentDir, f).Replace('/', '\\'))
+                    .ToList()
+                : [];
+            var defaults = new GameProfile();
+            var reset = current with
+            {
+                Cpu = current.Cpu with { CyclesMode = defaults.Cpu.CyclesMode, FixedCycles = defaults.Cpu.FixedCycles },
+                Machine = current.Machine with { Machine = defaults.Machine.Machine, AspectCorrection = defaults.Machine.AspectCorrection },
+                Memory = current.Memory with { SizeMb = defaults.Memory.SizeMb },
+                Sound = current.Sound with { SoundBlaster = defaults.Sound.SoundBlaster, Midi = defaults.Sound.Midi },
+                Display = defaults.Display,
+                Origin = ProfileOrigin.Default,
+            };
+            return _services.Resolver.Resolve(reset, paths).Profile;
+        });
+        _services.Store.WriteProfile(gameboxPath, resolved);
+        if (_game?.Game.GameboxPath != gameboxPath)
+            return; // another game was picked meanwhile; its options are on screen now
         _profile = resolved;
 
         PopulateGameOptions();
-        GameOptionsStatus.Foreground = Success;
-        GameOptionsStatus.Text = "Reset to catalog default.";
+        Set(GameOptionsStatus, "Reset to catalog default.", Success);
     }
 
     // ── Snaps (art accounts) ──────────────────────────────────────────────────────
@@ -229,16 +274,35 @@ public partial class PreferencesWindow : Window
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
         if (key == Key.Escape)
         {
-            box.Text = box == HotkeyMouseLock ? "Middle Mouse"
-                : box == HotkeyRecord ? "F9"
-                : box == HotkeyMenu ? "F10"
-                : box == HotkeySaveState ? "F5"
-                : box == HotkeyLoadState ? "F8"
-                : "F12";
+            box.Text = HotkeyDefault(box);
+            return;
+        }
+        if (box == HotkeyFullscreen)
+        {
+            // A chord: wait for the key that goes with the modifiers, then show it as "Alt+Enter".
+            if (!KeyChord.IsModifier(key))
+                box.Text = new KeyChord(key, Keyboard.Modifiers).ToString();
             return;
         }
         box.Text = key.ToString();
     }
+
+    // What Esc resets each box to (the same defaults UserSettings starts with).
+    private string HotkeyDefault(TextBox box) =>
+        box == HotkeyMouseLock ? "Middle Mouse"
+        : box == HotkeyRecord ? "F9"
+        : box == HotkeyMenu ? "F10"
+        : box == HotkeySaveState ? "F5"
+        : box == HotkeyLoadState ? "F8"
+        : box == HotkeyCheat ? "F11"
+        : box == HotkeyFastForward ? "F6"
+        : box == HotkeySlowMotion ? "F7"
+        : box == HotkeyRewind ? "F4"
+        : box == HotkeyPause ? "Pause"
+        : box == HotkeyShaderCycle ? "F3"
+        : box == HotkeyFps ? "F1"
+        : box == HotkeyFullscreen ? "Alt+Enter"
+        : "F12";
 
     private void OnSaveHotkeys(object sender, RoutedEventArgs e)
     {
@@ -255,6 +319,7 @@ public partial class PreferencesWindow : Window
         _services.Settings.PauseKey = HotkeyPause.Text.Trim();
         _services.Settings.ShaderCycleKey = HotkeyShaderCycle.Text.Trim();
         _services.Settings.FpsOverlayKey = HotkeyFps.Text.Trim();
+        _services.Settings.FullscreenKey = HotkeyFullscreen.Text.Trim();
         _services.SettingsStore.Save(_services.Settings);
         Set(HotkeysStatus, "Saved — applies next launch.", Success);
     }
@@ -279,6 +344,16 @@ public partial class PreferencesWindow : Window
         _services.Settings.VideoQuality = VideoQualityBox.SelectedIndex switch { 0 => "Low", 2 => "High", _ => "Medium" };
         _services.SettingsStore.Save(_services.Settings);
         Set(MediaStatus, "Saved.", Success);
+    }
+
+    private void OnShelfFinishChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (ShelfFinishBox.SelectedItem is not Controls.ShelfFinish finish
+            || finish == Controls.ShelfFinish.Named(_services.Settings.ShelfFinish))
+            return;
+        _services.Settings.ShelfFinish = finish.Name;
+        _services.SettingsStore.Save(_services.Settings);
+        (Owner as MainWindow)?.ApplyShelfFinish();
     }
 
     private void OnToggle3DBoxes(object sender, RoutedEventArgs e)
@@ -342,6 +417,15 @@ public partial class PreferencesWindow : Window
 
     // ── Downloads ─────────────────────────────────────────────────────────────────
 
+    private async Task<string> CatalogStatusAsync()
+    {
+        await _services.CatalogReady;
+        var (count, revision) = await Task.Run(() => (_services.Catalog.Count, _services.Catalog.Revision));
+        return count == 0
+            ? "No games yet."
+            : $"Recognizes {count} games (catalog revision {revision}).";
+    }
+
     private async void OnDownloadClick(object sender, RoutedEventArgs e)
     {
         if ((sender as FrameworkElement)?.DataContext is not DownloadRow row)
@@ -350,7 +434,7 @@ public partial class PreferencesWindow : Window
         row.IsBusy = true;
         if (row.CustomDownload is { } custom)
         {
-            try { await custom(msg => Dispatcher.Invoke(() => row.SetProgress(msg))); row.SetResult(true, null); }
+            try { await custom(msg => Dispatcher.Invoke(() => row.SetProgress(msg))); row.SetResult(true, null); await row.RefreshInstalledStatusAsync(); }
             catch (Exception ex) { row.SetResult(false, ex.Message); }
             row.IsBusy = false;
             return;

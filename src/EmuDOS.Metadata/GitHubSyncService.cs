@@ -32,18 +32,15 @@ public sealed record CloudSyncResult(int Uploaded, int Downloaded, string? Error
 public sealed class GitHubSyncService
 {
     private const string Api = "https://api.github.com";
-    private static readonly HttpClient Http = CreateClient();
+    internal static HttpClient Http { get; set; } = CreateClient(); // replaced only by tests
     private static readonly SemaphoreSlim Gate = new(1, 1); // only one sync at a time (launch + manual)
 
-    // The GitHub Contents API rejects large blobs (and a huge base64 string overflows the JSON
-    // serializer). Files above this are skipped during sync — mainly OS install .pure.zip overlays.
-    private const long MaxUploadBytes = 40L * 1024 * 1024;
-
-    // Per-machine token (the hostname squashed to path-safe chars). The library DB is namespaced
-    // with it so several machines / operating systems can share ONE sync repo without overwriting
-    // each other's library backup: the DB stores absolute, OS-specific paths and isn't portable
-    // across systems anyway, so each machine keeps its own. Saves stay shared (keyed by game name).
-    // Environment.MachineName is the hostname on Linux/macOS as well as Windows.
+    // Per-host library-DB snapshot name. The DB is whole-file last-writer-wins, and multiple machines
+    // share one saves repo, so a single shared db/library.db.gz lets one box clobber another's library
+    // (lost rows — the hazard that bit Emutastic). Namespacing the snapshot by machine means each box
+    // owns its own and they never overwrite each other. MUST be declared before any member that builds
+    // a path from it (static initializers run in source order; a later-initialized field would read
+    // null and collapse the name to "library..db.gz").
     private static readonly string MachineSuffix = BuildMachineSuffix();
 
     private static string BuildMachineSuffix()
@@ -54,6 +51,11 @@ public sealed class GitHubSyncService
         var suffix = sb.ToString().Trim('-');
         return suffix.Length == 0 ? "pc" : suffix;
     }
+    private static readonly string DbRepoPath = $"db/library.{MachineSuffix}.db.gz";
+
+    // The GitHub Contents API rejects large blobs (and a huge base64 string overflows the JSON
+    // serializer). Files above this are skipped during sync — mainly OS install .pure.zip overlays.
+    private const long MaxUploadBytes = 40L * 1024 * 1024;
 
     private readonly Action<string> _log;
     private byte[]? _encKey; // set per SyncAsync; non-null = encrypt uploads / decrypt downloads
@@ -224,6 +226,9 @@ public sealed class GitHubSyncService
                     && DateTime.TryParse(rm, null, System.Globalization.DateTimeStyles.RoundtripKind, out var remoteMtime)
                     && remoteMtime >= localMtime)
                     return false; // a newer or identical copy is already in the cloud
+                var hash = Sha256Hex(raw);
+                if (rm is null && manifest.TryGetValue(repoPath, out var prev) && prev == hash)
+                    return false; // unchanged here, and with no time on record the cloud copy may be newer
                 var upload = Wrap(raw);
                 if (upload.Length > MaxUploadBytes)
                 {
@@ -232,6 +237,7 @@ public sealed class GitHubSyncService
                 }
                 if (await PutAsync(token, login, repo, repoPath, upload, ct).ConfigureAwait(false))
                 {
+                    manifest[repoPath] = hash;
                     remoteMtimes[repoPath] = localMtime.ToString("o");
                     remoteManifestDirty = true;
                     return true;
@@ -247,7 +253,7 @@ public sealed class GitHubSyncService
                 var dbBytes = ReadShared(dbPath);
                 // Per-machine remote filename (db/library.<host>.db.gz): each machine owns its own
                 // DB backup in the shared repo, so two machines / OSes can never clobber each other's.
-                if (await PutIfChanged($"db/library.{MachineSuffix}.db.gz", dbBytes, () => Wrap(Gzip(dbBytes))).ConfigureAwait(false))
+                if (await PutIfChanged(DbRepoPath, dbBytes, () => Wrap(Gzip(dbBytes))).ConfigureAwait(false))
                 {
                     up++;
                     _log("Uploaded library database.");
@@ -332,40 +338,39 @@ public sealed class GitHubSyncService
             // Per-game pull: state files and notes that exist in the repo but not locally (additive,
             // only into games that exist locally).
             progress?.Report("Checking for saves to download…");
-            foreach (var folder in await ListNamesAsync(token, login, repo, "saves", ct).ConfigureAwait(false))
+            var tree = await GetTreeAsync(token, login, repo, ct).ConfigureAwait(false);
+            foreach (var (repoPath, sha) in tree)
             {
-                var localSaves = Path.Combine(gameboxesDir, folder, "saves");
+                if (repoPath.Split('/') is not ["saves", var folder, var fname])
+                    continue;
                 if (!Directory.Exists(Path.Combine(gameboxesDir, folder)))
                     continue; // can't restore saves for a game that isn't installed here
-                foreach (var (fname, sha) in await ListEntriesAsync(token, login, repo, $"saves/{folder}", ct).ConfigureAwait(false))
+                var localSaves = Path.Combine(gameboxesDir, folder, "saves");
+                var local = Path.Combine(localSaves, fname);
+                // State files are immutable slots — additive, never re-downloaded. The .pure.zip
+                // overlay is mutable, so pull it when the shared manifest says the cloud copy is
+                // newer than ours (newest-wins), in addition to when it's missing locally.
+                bool isPure = fname.EndsWith(".pure.zip", StringComparison.OrdinalIgnoreCase);
+                if (File.Exists(local) && !(isPure && RemoteNewer(remoteMtimes, repoPath, local)))
+                    continue;
+                var bytes = await GetBlobAsync(token, login, repo, sha, ct).ConfigureAwait(false);
+                if (bytes is null)
+                    continue;
+                bytes = Unwrap(bytes);
+                if (bytes is null) // encrypted but no/wrong passphrase
                 {
-                    var local = Path.Combine(localSaves, fname);
-                    var repoPath = $"saves/{folder}/{fname}";
-                    // State files are immutable slots — additive, never re-downloaded. The .pure.zip
-                    // overlay is mutable, so pull it when the shared manifest says the cloud copy is
-                    // newer than ours (newest-wins), in addition to when it's missing locally.
-                    bool isPure = fname.EndsWith(".pure.zip", StringComparison.OrdinalIgnoreCase);
-                    if (File.Exists(local) && !(isPure && RemoteNewer(remoteMtimes, repoPath, local)))
-                        continue;
-                    var bytes = await GetBlobAsync(token, login, repo, sha, ct).ConfigureAwait(false);
-                    if (bytes is null)
-                        continue;
-                    bytes = Unwrap(bytes);
-                    if (bytes is null) // encrypted but no/wrong passphrase
-                    {
-                        _log($"Skipped (can't decrypt) {repoPath}");
-                        continue;
-                    }
-                    Directory.CreateDirectory(localSaves);
-                    File.WriteAllBytes(local, bytes);
-                    StampMtime(remoteMtimes, repoPath, local); // match the manifest so we don't re-upload it
-                    down++;
-                    _log($"Downloaded {repoPath}");
+                    _log($"Skipped (can't decrypt) {repoPath}");
+                    continue;
                 }
+                Directory.CreateDirectory(localSaves);
+                File.WriteAllBytes(local, bytes);
+                StampMtime(remoteMtimes, repoPath, local); // match the manifest so we don't re-upload it
+                down++;
+                _log($"Downloaded {repoPath}");
             }
 
             // Pull in-game saves: ingame/{folder}/** into that game's content/, when missing locally.
-            foreach (var (path, sha) in await GetTreeAsync(token, login, repo, ct).ConfigureAwait(false))
+            foreach (var (path, sha) in tree)
             {
                 if (!path.StartsWith("ingame/", StringComparison.Ordinal))
                     continue;
@@ -541,11 +546,13 @@ public sealed class GitHubSyncService
     // of "which copy is newest". Never encrypted: it holds timestamps only, no save content.
     private static async Task<Dictionary<string, string>> LoadRemoteManifestAsync(string token, string login, string repo, CancellationToken ct)
     {
+        using var resp = await SendAsync(HttpMethod.Get, $"{Api}/repos/{login}/{repo}/contents/manifest.json", token, ct: ct).ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+            return new(StringComparer.Ordinal); // nothing synced yet
+        // Any other failure stops the sync: without the times, older saves here could replace newer ones.
+        resp.EnsureSuccessStatusCode();
         try
         {
-            using var resp = await SendAsync(HttpMethod.Get, $"{Api}/repos/{login}/{repo}/contents/manifest.json", token, ct: ct).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode)
-                return new(StringComparer.Ordinal);
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
             var b64 = doc.RootElement.GetProperty("content").GetString() ?? "";
             var json = Encoding.UTF8.GetString(Convert.FromBase64String(b64.Replace("\n", "")));

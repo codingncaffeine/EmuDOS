@@ -76,6 +76,10 @@ public sealed class UserSettings
     /// <summary>In-game key that toggles the FPS overlay (current vs. locked frame rate).</summary>
     public string FpsOverlayKey { get; set; } = "F1";
 
+    /// <summary>Key gesture that switches the game window between a window and borderless fullscreen
+    /// (a modifier chord such as "Alt+Enter", the DOSBox convention).</summary>
+    public string FullscreenKey { get; set; } = "Alt+Enter";
+
     /// <summary>The CRT video shader applied to games: "Off", "Scanlines", or "Crt".</summary>
     public string VideoShader { get; set; } = "Off";
 
@@ -97,6 +101,21 @@ public sealed class UserSettings
     /// <summary>Optional passphrase to encrypt cloud-synced save data (empty = no encryption). Protects
     /// the copy stored in the cloud repo; the same passphrase is needed on every PC that syncs.</summary>
     public string CloudEncryptionPassphrase { get; set; } = string.Empty;
+
+    /// <summary>Whether covers that earlier versions gave to several games of a series were corrected.</summary>
+    public bool SharedCoversRepaired { get; set; }
+
+    // --- Library window. ---
+
+    /// <summary>Wood finish of the bookcase, by name (empty = the default).</summary>
+    public string ShelfFinish { get; set; } = string.Empty;
+
+    /// <summary>Size of the library window when it was last closed (0 = the default size).</summary>
+    public double WindowWidth { get; set; }
+
+    public double WindowHeight { get; set; }
+
+    public bool WindowMaximized { get; set; }
 
     // --- Updates. ---
 

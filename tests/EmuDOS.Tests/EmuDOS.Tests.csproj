@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
@@ -16,6 +16,11 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+  </ItemGroup>
+
+  <!-- The app targets Windows only; its shelf geometry has no UI types, so it is tested from source. -->
+  <ItemGroup>
+    <Compile Include="..\..\src\EmuDOS\Controls\ShelfLayout.cs" Link="ShelfLayout.cs" />
   </ItemGroup>
 
   <ItemGroup>

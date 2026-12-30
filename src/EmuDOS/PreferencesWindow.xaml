@@ -87,6 +87,13 @@
         <TabItem Header="Snaps">
             <ScrollViewer VerticalScrollBarVisibility="Auto">
                 <StackPanel Margin="22,18">
+                    <TextBlock Text="Bookshelf" Style="{StaticResource Heading}" Margin="0,0,0,4"/>
+                    <TextBlock Style="{StaticResource Muted}" Margin="0,0,0,8" Text="Choose the wood finish for the shelf."/>
+                    <ComboBox x:Name="ShelfFinishBox" Width="200" HorizontalAlignment="Left"
+                              Foreground="{StaticResource TextPrimary}" SelectionChanged="OnShelfFinishChanged"/>
+
+                    <Separator Margin="0,22" Background="{StaticResource BorderNormal}"/>
+
                     <TextBlock Text="Box style" Style="{StaticResource Heading}" Margin="0,0,0,4"/>
                     <TextBlock Style="{StaticResource Muted}" Margin="0,0,0,8"
                                Text="Show 3D box renders instead of flat 2D covers (where a 3D box has been downloaded). Right-click a game to override this for it alone."/>
@@ -131,14 +138,15 @@
             <ScrollViewer VerticalScrollBarVisibility="Auto">
                 <StackPanel Margin="22,18">
                     <TextBlock Text="Screenshots" Style="{StaticResource Heading}" Margin="0,0,0,4"/>
-                    <TextBlock Style="{StaticResource Muted}" Margin="0,0,0,10"
-                               Text="Press F12 in-game to capture a screenshot."/>
+                    <TextBlock x:Name="ScreenshotHelp" Style="{StaticResource Muted}" Margin="0,0,0,10"/>
 
                     <TextBlock Text="Save folder" Style="{StaticResource FieldLabel}"/>
                     <DockPanel>
                         <Button DockPanel.Dock="Right" Content="Browse…" Margin="8,0,0,0" Padding="14,5" Click="OnBrowseScreenshotFolder"/>
                         <TextBox x:Name="ScreenshotFolderBox"/>
                     </DockPanel>
+                    <TextBlock Style="{StaticResource Muted}" FontSize="11" Margin="0,4,0,0"
+                               Text="Leave it empty to keep screenshots in each game's own folder (Manage → Screenshots)."/>
 
                     <TextBlock Text="Capture size" Style="{StaticResource FieldLabel}" Margin="0,12,0,0"/>
                     <ComboBox x:Name="ScreenshotSizeBox" Width="240" HorizontalAlignment="Left" Foreground="{StaticResource TextPrimary}">
@@ -149,14 +157,15 @@
                     <Separator Margin="0,22" Background="{StaticResource BorderNormal}"/>
 
                     <TextBlock Text="Video recording" Style="{StaticResource Heading}" Margin="0,0,0,4"/>
-                    <TextBlock Style="{StaticResource Muted}" Margin="0,0,0,10"
-                               Text="Press F9 in-game to start/stop recording. Needs FFmpeg (install it from the Downloads tab)."/>
+                    <TextBlock x:Name="RecordHelp" Style="{StaticResource Muted}" Margin="0,0,0,10"/>
 
                     <TextBlock Text="Save folder" Style="{StaticResource FieldLabel}"/>
                     <DockPanel>
                         <Button DockPanel.Dock="Right" Content="Browse…" Margin="8,0,0,0" Padding="14,5" Click="OnBrowseVideoFolder"/>
                         <TextBox x:Name="VideoFolderBox"/>
                     </DockPanel>
+                    <TextBlock Style="{StaticResource Muted}" FontSize="11" Margin="0,4,0,0"
+                               Text="Leave it empty to keep videos in each game's own folder (Manage → Videos)."/>
 
                     <TextBlock Text="Quality" Style="{StaticResource FieldLabel}" Margin="0,12,0,0"/>
                     <ComboBox x:Name="VideoQualityBox" Width="240" HorizontalAlignment="Left" Foreground="{StaticResource TextPrimary}">
@@ -245,6 +254,12 @@
                              Cursor="Hand" PreviewKeyDown="OnHotkeyCapture"/>
                     <TextBlock Style="{StaticResource Muted}" FontSize="11" Margin="0,4,0,0"
                                Text="Shows the current frame rate (and the per-game lock, if set) in a corner."/>
+
+                    <TextBlock Text="Fullscreen" Style="{StaticResource FieldLabel}" Margin="0,12,0,0"/>
+                    <TextBox x:Name="HotkeyFullscreen" Width="200" HorizontalAlignment="Left" IsReadOnly="True"
+                             Cursor="Hand" PreviewKeyDown="OnHotkeyCapture"/>
+                    <TextBlock Style="{StaticResource Muted}" FontSize="11" Margin="0,4,0,0"
+                               Text="Takes a key with modifiers, such as Alt+Enter. Each game remembers whether it was fullscreen."/>
 
                     <StackPanel Orientation="Horizontal" Margin="0,18,0,0">
                         <Button Content="Save" Click="OnSaveHotkeys" Padding="18,6"/>

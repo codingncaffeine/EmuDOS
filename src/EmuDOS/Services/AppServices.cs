@@ -28,14 +28,31 @@ public sealed class AppServices
         SystemFiles = new SystemFileInstaller(Paths);
         Catalog = new CatalogDatabase(System.IO.Path.Combine(Paths.CatalogDir, "catalog.db"));
         Resolver = new ProfileResolver(Catalog);
-        Import = new ImportPipeline(Paths, Store, Resolver);
         Downloads = new DownloadService(new HttpClient(), Paths);
+        // A weak executable guess gets a short headless trial boot (once the core is downloaded).
+        Import = new ImportPipeline(Paths, Store, Resolver, new ProcessTrialBooter(() =>
+            Downloads.IsInstalled(AssetManifest.DosBoxPure) ? Downloads.InstalledPath(AssetManifest.DosBoxPure) : null));
+        CatalogUpdater = new CatalogUpdater(Catalog, Downloads);
 
-        _screenScraperHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+        _screenScraperHttp = new HttpClient(new SocketsHttpHandler
+        {
+            AutomaticDecompression = System.Net.DecompressionMethods.All, // a series search is megabytes of JSON
+        }) { Timeout = TimeSpan.FromSeconds(60) };
         _screenScraperHttp.DefaultRequestHeaders.Add("User-Agent", "EmuDOS/1.0");
         SnapsLog = new AppLog(Paths, "snaps.log");
         SystemLog = new AppLog(Paths, "system.log");
         CloudLog = new AppLog(Paths, "cloud-sync.log");
+
+        // The embedded catalog baseline goes in before anything reads the catalog; imports await this.
+        CatalogReady = Task.Run(() =>
+        {
+            try
+            {
+                if (CatalogUpdater.EnsureBaseline())
+                    SystemLog.Info($"Catalog: installed the built-in catalog (revision {Catalog.Revision}, {Catalog.Count} games).");
+            }
+            catch (Exception ex) { SystemLog.Error($"Catalog: built-in catalog install failed: {ex.Message}"); }
+        });
         Art = BuildArtService();
     }
 
@@ -67,6 +84,13 @@ public sealed class AppServices
 
     public DownloadService Downloads { get; }
 
+    /// <summary>Installs the embedded catalog baseline and fetches newer catalogs.</summary>
+    public CatalogUpdater CatalogUpdater { get; }
+
+    /// <summary>Completes once the embedded catalog baseline is installed (or found older than the
+    /// installed one). Await it before matching games against the catalog.</summary>
+    public Task CatalogReady { get; }
+
     public ArtService Art { get; private set; }
 
     public ManualService Manuals { get; private set; } = null!;
@@ -79,8 +103,9 @@ public sealed class AppServices
     public async Task<(bool Ok, int MaxThreads)> ValidateScreenScraperAsync(string user, string password)
     {
         var result = await new ScreenScraperClient(_screenScraperHttp, user, password).ValidateLoginAsync();
-        SnapsLog.Info($"ScreenScraper login test for '{user}': {(result.Ok ? "SUCCESS" : "FAILED")} (maxthreads={result.MaxThreads})");
-        return result;
+        SnapsLog.Info($"ScreenScraper login test for '{user}': {(result.Ok ? "SUCCESS" : "FAILED")} "
+                      + $"(maxthreads={result.MaxThreads}; {result.Detail})");
+        return (result.Ok, result.MaxThreads);
     }
 
     /// <summary>Verify a SteamGridDB API key; logs the result.</summary>
@@ -99,6 +124,6 @@ public sealed class AppServices
             ? null
             : new SteamGridDbClient(_screenScraperHttp, Settings.SteamGridDbKey);
         Manuals = new ManualService(screenScraper, new ArchiveOrgManualClient(_screenScraperHttp));
-        return new ArtService(screenScraper, steamGridDb);
+        return new ArtService(screenScraper, new LibretroThumbnailsClient(_screenScraperHttp), steamGridDb);
     }
 }
