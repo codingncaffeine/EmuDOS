@@ -84,6 +84,12 @@ public partial class MainWindow : Window
         Vm?.ReapplyBoxStyle(); // pick up a changed "Use 3D boxes by default"
     }
 
+    private void OnLibraryCheckup(object sender, RoutedEventArgs e)
+    {
+        if (Vm is not null)
+            new LibraryCheckupWindow(Vm, ((App)Application.Current).Services, tile => _ = LaunchGameAsync(tile)) { Owner = this }.Show();
+    }
+
     private async void OnDownloadMissingArt(object sender, RoutedEventArgs e)
     {
         if (Vm is not null)

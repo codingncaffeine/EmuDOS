@@ -14,6 +14,7 @@ Inspired by [Boxer](http://boxerapp.com/) for the Mac, built Windows-first.
 
 - **Bookshelf library** — your games as box art on a shelf that resizes with the window and comes in four wood finishes; hover a box to preview its gameplay video in a retro monitor, and press <kbd>Ctrl</kbd>+<kbd>F</kbd> to search and filter. Drop a folder, `.zip`, or CD image to import, or a whole folder of games at once.
 - **2D & 3D box art** — downloaded automatically from ScreenScraper, the libretro thumbnails, and SteamGridDB. If you don't like a cover, right-click the game and pick another from every source, or drop in your own. Choose 2D or 3D per game or library-wide. Logos, marquees, maps and screenshots download from the Manage window's Extras tab.
+- **Library checkup** — right-click the shelf to find wrong titles, second copies of a game, games that still need to be installed, and entries that aren't games. Each one has a button that takes care of it, and nothing changes until you click.
 - **Just-works settings** — a curated catalog applies known-good DOSBox options on import; everything is overridable per game and survives updates.
 - **Discs & Windows** — multi-disc games, disc swapping, and installing/booting a full Windows 9x.
 - **Roland MT-32** — drop the ROMs in and MT-32 games use them, with an on-screen dot-matrix LCD.
